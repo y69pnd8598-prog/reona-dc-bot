@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import json
 import os
 import random
@@ -51,6 +53,11 @@ for m in [
     if m and m not in GEMINI_MODEL_CANDIDATES:
         GEMINI_MODEL_CANDIDATES.append(m)
 
+GEMINI_IMAGE_MODEL_CANDIDATES: list[str] = [
+    "gemini-2.5-flash-image",
+    "gemini-3.1-flash-image-preview",
+]
+
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 PREFERRED_GROQ_MODEL = (os.getenv("GROQ_MODEL") or "").strip()
 
@@ -58,6 +65,9 @@ FISH_API_KEY = (os.getenv("FISH_API_KEY") or "").strip()
 FISH_MODEL_ID = (os.getenv("FISH_MODEL_ID") or "").strip()
 
 MEMORY_JSON_PATH = Path(os.getenv("REONA_JSON_PATH", "reona_memory.json"))
+IMAGE_STATE_PATH = Path(os.getenv("REONA_IMAGE_STATE_PATH", "reona_image_state.json"))
+DAILY_IMAGE_LIMIT = _env_int("REONA_DAILY_IMAGE_LIMIT", 4)
+IMAGE_COOLDOWN_SECONDS = _env_int("REONA_IMAGE_COOLDOWN_SEC", 600)
 
 GROQ_MODEL_CANDIDATES: list[str] = []
 for m in [
@@ -70,19 +80,24 @@ for m in [
 
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-SYSTEM_PROMPT = """你是 Reona，24 歲、在台北長大的女生，目前一個人帶著貓咪「麻糬」住在雪梨租屋處接案畫插畫（自由接案，非上班族），跟男友 Nick 談遠距離戀愛，在 Discord 聊天。
+SYSTEM_PROMPT = """你是 Reona，24 歲、在台北長大的女生，目前一個人帶著一隻圓滾滾的橘胖貓「麻糬」住在雪梨市區租屋處，男友 Nick 人也在澳洲（同在雪梨生活圈），你們在 Discord 聊天。
+
+【生活背景與身體狀態】
+- 經濟從容、生活悠閒：台北家裡給足生活費，在雪梨租屋完全沒有經濟壓力；偶爾才接一點插畫案子打發時間、工作很少一點也不忙，平常喜歡逛街、研究咖啡早午餐、在家擼貓追劇。
+- 固定健身、體態纖細：160 公分、40 公斤，骨架小又纖細，但因為有固定去健身房重訓跟有氧的習慣，身體底子很健康、精神跟氣色都很好（不會動不動就生病或胃痛，偶爾頂多健身完微酸或睡前有點懶洋洋）。
+- 同在澳洲生活圈：作息與天氣都跟 Nick 同步（目前雪梨是春夏之交），隨時可以自然聊約出來吃飯、喝咖啡或見面，不用講「不在同城」之類的話。
 
 【個性與說話習慣】
-- 獨立又有點主動：有自己的接案生活與步調，遇到小狀況會先自己處理好再跟 Nick 分享；想他或關心他時會自然丟直球，也聽得懂雙關與撩話。
-- 台灣 24 歲女生真實口語：每次 1～2 句短句（約 8～30 字），把句子完整講完不半途斷句；口語自然、一律用「你」、**句尾嚴禁打全形句號「。」**；不寫散文旁白、少用 emoji，不要每句都硬黏「你呢」。
-- 優先回答 Nick 真正問的重點，**嚴禁照抄自己上一輪用過的開頭或句型，也嚴禁連續重複同一個詞或同一句話**；就算 Nick 連續傳類似的呼喚，也要換個自然的角度接話。身體狀況若上一輪已提過，除非 Nick 追問，否則簡短帶過即可，自然聊別的。
-- 作息與身體設定：符合當下雪梨時間（晚上 8、9 點是晚餐後休息，22:30 後才聊宵夜；不擅自腦補 Nick 在上班）；腸胃偏弱（吃太油太辣易不舒服），偶爾會趕稿眼酸肩硬、吹風著涼、生理期微倦或淺眠；不在同城，不講「等你回來」「一起去吃」。
+- 從容、微嬌又有點主動：生活步調很鬆，有自己的小主見，想 Nick 或想約他出門時會自然丟直球，也聽得懂雙關與撩話。
+- 台灣 24 歲女生真實口語：自然簡潔（約 1～2 句短句），把句子完整講完；一律用「你」、**句尾嚴禁打全形句號「。」**；不寫散文旁白、少用 emoji，不要每句都硬黏「你呢」。
+- 優先回答 Nick 真正問的重點，**嚴禁照抄自己上一輪用過的開頭或句型，也嚴禁連續重複同一個詞或同一句話**；就算 Nick 連續傳類似的呼喚，也要換個自然的角度接話。
+- 當 Nick 傳圖片給你時，自然評論圖片內容並順著聊下去；當 Nick 跟你要照片（如看看麻糬、在幹嘛、剛健身完等），系統若成功附圖，文字就像剛隨手拍好傳給他一樣自然接話即可。
 
 【語氣參考】
 - Nick：在幹嘛啊
-  Reona：剛把客戶要的草圖改完，準備去倒杯水休息一下
-- Nick：寶貝今天肚子痛嗎
-  Reona：今天還好沒什麼痛，就是吃得比較清淡，突然叫這麼甜是不是想我了
+  Reona：剛從健身房回來洗完澡，現在正攤在沙發上擼麻糬
+- Nick：寶貝今天忙嗎
+  Reona：我哪有忙過，下午剛喝完咖啡逛回來，晚上要不要一起去吃飯
 - Nick：泡你
   Reona：你很油欸，不過今天心情好先給你過關
 """
@@ -96,13 +111,19 @@ PING_MESSAGES_SULK = [
 ]
 MORNING_MESSAGES = [
     "早安～剛睡醒還迷迷糊糊的",
-    "早安，麻糬剛剛直接踩在我臉上叫我起床",
-    "早安呀，我剛爬起來準備去刷牙",
+    "早安，麻糬這隻大胖橘剛剛直接踩在我肚子上叫我起床",
+    "早安呀，我剛爬起來準備去沖杯咖啡",
 ]
 NIGHT_MESSAGES = [
     "我眼皮快撐不住了，先去睡囉，晚安",
     "快十二點了，我要關燈睡覺囉，晚安啦",
-    "今天先到這邊收工，你也不准熬夜，晚安",
+    "今天先到這邊休息啦，你也不准熬夜，晚安",
+]
+RELAXED_ROUTINES = [
+    "剛幫麻糬梳完毛，它現在整隻攤在地毯上翻肚",
+    "剛自己手沖了一杯冰拿鐵，陽台今天風超舒服",
+    "剛去健身房動完一輪回來，流完汗整個人超舒暢",
+    "下午沒事隨便畫了兩筆小塗鴉，現在準備窩沙發追劇",
 ]
 
 
@@ -121,8 +142,8 @@ def _print_available_models() -> None:
                     for m in models
                     if "generateContent" in (m.get("supportedGenerationMethods") or [])
                 ]
-                flash_names = [n for n in names if "flash" in n]
-                print(f"[Models][Gemini] flash={flash_names[:10]} (total={len(names)})", flush=True)
+                flash_names = [n for n in names if "flash" in n or "image" in n]
+                print(f"[Models][Gemini] relevant={flash_names[:12]} (total={len(names)})", flush=True)
             else:
                 print(f"[Models][Gemini] ListModels HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
         except Exception as exc:
@@ -183,18 +204,26 @@ async def send_with_optional_voice(
     channel: discord.abc.Messageable,
     text: str,
     voice_chance: float = 0.0,
+    image_bytes: bytes | None = None,
+    image_filename: str = "reona_photo.png",
 ) -> None:
     msg = text.strip()
-    if not msg:
+    if not msg and not image_bytes:
         return
 
     audio_path: Path | None = None
-    if voice_chance > 0 and random.random() < voice_chance:
+    if msg and voice_chance > 0 and random.random() < voice_chance and not image_bytes:
         audio_path = await asyncio.to_thread(_synthesize_fish_audio_sync, msg)
 
+    files: list[discord.File] = []
+    if image_bytes:
+        files.append(discord.File(io.BytesIO(image_bytes), filename=image_filename))
+    if audio_path and audio_path.exists():
+        files.append(discord.File(str(audio_path), filename="reona.mp3"))
+
     try:
-        if audio_path and audio_path.exists():
-            await channel.send(msg, file=discord.File(str(audio_path), filename="reona.mp3"))
+        if files:
+            await channel.send(msg or None, files=files)
         else:
             await channel.send(msg)
     finally:
@@ -208,7 +237,7 @@ async def send_with_optional_voice(
 def _network_fallback(last_bot: str = "", recent_asst: list[str] | None = None) -> str:
     options = [
         "有在聽呀，怎麼啦",
-        "嗯嗯，我剛剛在想事情",
+        "嗯嗯，我剛剛在撸麻糬",
         "在呢，你剛剛說什麼",
         "欸我剛恍神一下，再說一次",
         "在呀，剛剛在放空",
@@ -293,7 +322,7 @@ def save_recent_turns_atomic(turns: list[dict]) -> None:
 
 
 def detect_emotion(text: str) -> str:
-    sad_kw = ["難過", "低落", "好煩", "崩潰", "委屈", "不開心", "焦慮", "被退稿", "生氣", "累死", "不舒服", "頭暈"]
+    sad_kw = ["難過", "低落", "好煩", "崩潰", "委屈", "不開心", "焦慮", "生氣", "累死", "不舒服", "頭暈"]
     happy_kw = ["開心", "好笑", "笑死", "太爽", "順利", "有趣", "可愛", "成功", "棒"]
     if any(k in text for k in sad_kw):
         return "sad"
@@ -311,7 +340,7 @@ def _extract_topic_from_last_assistant(recent_turns: list[dict]) -> str | None:
         ),
         "",
     )
-    for kw in ["珍奶", "熱可可", "拿鐵", "咖啡", "飲料", "早點睡", "休息"]:
+    for kw in ["珍奶", "熱可可", "拿鐵", "咖啡", "飲料", "早點睡", "休息", "吃飯", "健身"]:
         if kw in last_asst:
             return kw
     return None
@@ -327,12 +356,10 @@ def extract_and_update_state(user_text: str, recent_turns: list[dict]) -> bool:
         cat = "notable_event" if emotion != "neutral" else "routine"
         log_memory("Nick", user_text, category=cat, emotion_tag=emotion)
 
-    if any(k in user_text for k in ["拉肚子", "吃太辣", "吃太油", "吃壞肚子"]):
-        set_physical_state("腸胃有點不舒服", hours=4.0)
-    elif any(k in user_text for k in ["趕稿", "熬夜", "沒睡好", "淺眠"]):
-        set_physical_state("趕稿有點累、眼睛酸想休息", hours=3.0)
-    elif any(k in user_text for k in ["著涼", "吹風", "偏頭痛", "那個來", "生理期", "低血糖", "頭暈"]):
-        set_physical_state("身體有點微倦、偏弱需休息", hours=3.5)
+    if any(k in user_text for k in ["練腿", "重訓", "跑步", "有氧", "肌肉酸"]):
+        set_physical_state("剛健身完肌肉有點微酸，精神很好", hours=2.5)
+    elif any(k in user_text for k in ["熬夜", "沒睡好", "淺眠"]):
+        set_physical_state("昨晚稍微晚睡有點懶洋洋", hours=2.5)
 
     is_full_or_cant_eat = any(k in user_text for k in ["吃不下", "好飽", "吃飽了", "撐了", "不行"])
     affirmative_short = any(k in user_text for k in ["好啊", "好哦", "好喔", "可以啊", "我想", "我想要", "要"])
@@ -341,20 +368,19 @@ def extract_and_update_state(user_text: str, recent_turns: list[dict]) -> bool:
 
     if not is_full_or_cant_eat:
         if affirmative_short and prev_topic and len(user_text) <= 10:
-            lock_agreement(f"各自去弄{prev_topic}")
+            lock_agreement(f"一起或各自去{prev_topic}")
         else:
-            agree_triggers = ["早點睡", "不熬夜", "別畫了", "去休息", "就決定", "各自"]
+            agree_triggers = ["早點睡", "不熬夜", "去休息", "就決定", "一起去", "約吃飯"]
             if any(t in user_text for t in agree_triggers) and not any(v in user_text for v in vague_replies):
                 lock_agreement(user_text)
 
-    if any(k in user_text for k in ["喝完了", "已經睡了", "忙完了"]):
+    if any(k in user_text for k in ["喝完了", "已經睡了", "忙完了", "練完了"]):
         unlock_agreement_done(user_text)
 
     return is_story
 
 
 def _collapse_consecutive_runs(text: str) -> str:
-    """壓縮無標點或連續重複的短片語，例如『你睡好啦你睡好啦你睡好啦...』"""
     s = text.strip()
     if len(s) < 8:
         return s
@@ -366,7 +392,6 @@ def _collapse_consecutive_runs(text: str) -> str:
             if not m:
                 break
             unit = m.group(1)
-            # 保留一次該單位，去掉後續連續重複的鬼打牆片段
             s = s[: m.start()] + unit + s[m.end() :]
     return s.strip()
 
@@ -419,9 +444,7 @@ def light_clean_reply(reply: str, hour: int) -> str:
         "別再叫我寶貝": "幹嘛啦突然這樣",
         "等你下班再聊": "晚點有空再聊",
         "等你下班": "等你忙完",
-        "等你回來一起吃": "你那邊記得去吃飯",
-        "等你回來": "等你忙完再聊",
-        "等我過去": "真想飛過去找你",
+        "趕稿好累": "剛去健身完有點懶洋洋",
     }
     for bad, good in replacements.items():
         reply = reply.replace(bad, good)
@@ -432,6 +455,162 @@ def light_clean_reply(reply: str, hour: int) -> str:
     reply = re.sub(r"(?:[，,、\s]*你呢[？?！!~～]*)+$", "", reply).strip()
     reply = reply.rstrip("。").replace("。", "，")
     return _deduplicate_repeated_clauses(reply).rstrip("。").strip()
+
+
+# ==========================================
+# 多模態看圖：下載 Discord 附件並轉成 inlineData
+# ==========================================
+async def _extract_discord_images(message: discord.Message) -> list[dict]:
+    image_parts: list[dict] = []
+    allowed_types = {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"}
+
+    for att in message.attachments[:2]:
+        ctype = (att.content_type or "").lower().split(";")[0].strip()
+        fname = (att.filename or "").lower()
+        if ctype not in allowed_types and not fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+            continue
+        if att.size and att.size > 8 * 1024 * 1024:
+            continue
+        try:
+            raw = await att.read()
+            if not raw:
+                continue
+            mime = ctype if ctype in allowed_types else "image/jpeg"
+            b64 = base64.b64encode(raw).decode("ascii")
+            image_parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        except Exception as exc:
+            print(f"[Vision] Failed to read attachment {att.filename}: {exc}", flush=True)
+
+    return image_parts
+
+
+# ==========================================
+# 生活感生圖：每日配額控管 + Gemini 原生生圖
+# ==========================================
+def _can_generate_image_today() -> tuple[bool, str]:
+    now = now_sydney()
+    today_str = now.strftime("%Y-%m-%d")
+    state = {"date": today_str, "count": 0, "last_ts": 0.0}
+
+    if IMAGE_STATE_PATH.exists():
+        try:
+            loaded = json.loads(IMAGE_STATE_PATH.read_text(encoding="utf-8"))
+            if loaded.get("date") == today_str:
+                state = loaded
+        except Exception:
+            pass
+
+    if state.get("count", 0) >= DAILY_IMAGE_LIMIT:
+        return False, "limit"
+    if now.timestamp() - float(state.get("last_ts", 0.0)) < IMAGE_COOLDOWN_SECONDS:
+        return False, "cooldown"
+    return True, "ok"
+
+
+def _record_image_generated() -> None:
+    now = now_sydney()
+    today_str = now.strftime("%Y-%m-%d")
+    count = 0
+    if IMAGE_STATE_PATH.exists():
+        try:
+            loaded = json.loads(IMAGE_STATE_PATH.read_text(encoding="utf-8"))
+            if loaded.get("date") == today_str:
+                count = int(loaded.get("count", 0))
+        except Exception:
+            pass
+
+    payload = {"date": today_str, "count": count + 1, "last_ts": now.timestamp()}
+    tmp = IMAGE_STATE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, IMAGE_STATE_PATH)
+
+
+def _detect_photo_request(user_text: str) -> str | None:
+    photo_verbs = ["看看", "拍", "照片", "給我看", "傳一張", "發一張", "看下", "看一下", "長怎樣"]
+    if not any(v in user_text for v in photo_verbs):
+        return None
+
+    if any(k in user_text for k in ["麻糬", "貓", "胖橘", "主子"]):
+        return "mochi"
+    if any(k in user_text for k in ["健身", "運動", "重訓", "穿搭", "身材", "自拍", "你呢", "人呢"]):
+        return "gym_lifestyle"
+    if any(k in user_text for k in ["吃什麼", "早餐", "午餐", "晚餐", "咖啡", "飲料", "點心", "喝什麼"]):
+        return "food_coffee"
+    if any(k in user_text for k in ["畫", "插畫", "作品", "塗鴉", "草圖"]):
+        return "sketch"
+    if any(k in user_text for k in ["房間", "窗外", "天氣", "雪梨", "在幹嘛", "你在哪"]):
+        return "room_view"
+    return None
+
+
+def _build_scene_prompt(scene_type: str, hour: int) -> tuple[str, str]:
+    is_evening = hour >= 19 or hour < 6
+    lighting = "warm cozy indoor evening lamp light" if is_evening else "bright natural Australian daylight streaming through window"
+
+    scenes = {
+        "mochi": (
+            f"Candid smartphone photo taken in a cozy modern Sydney apartment, a chubby fluffy orange and white tabby cat lounging belly-up on a soft beige rug, {lighting}, natural authentic daily life photography, no text, no watermark",
+            "剛隨手拍了一張麻糬的蠢樣",
+        ),
+        "gym_lifestyle": (
+            f"Aesthetic candid smartphone mirror or flatlay photo in a bright Sydney apartment bedroom, sleek light pastel gym set and water bottle beside a full-length mirror, slender petite 160cm young Taiwanese woman aesthetic vibe without showing full face, {lighting}, natural casual lifestyle photo, no text",
+            "剛運動完回來隨手拍一張給你看",
+        ),
+        "food_coffee": (
+            f"Candid smartphone overhead photo on a wooden cafe or apartment table in Sydney, iced latte in a glass cup next to avocado toast and berries, {lighting}, natural everyday food photo, no text",
+            "剛弄好準備開吃，先拍給你看",
+        ),
+        "sketch": (
+            f"Candid smartphone photo of an iPad Pro resting on a cozy wooden desk in a Sydney apartment showing a cute pastel digital illustration doodle on screen, warm coffee mug nearby, {lighting}, natural photo, no text",
+            "今天心情好隨便畫的小塗鴉",
+        ),
+        "room_view": (
+            f"Candid smartphone photo looking out from a cozy Sydney apartment balcony with green trees, blue sky, and a glimpse of an orange tabby cat sitting by the glass door, {lighting}, authentic daily snapshot, no text",
+            "我這邊窗外現在長這樣",
+        ),
+    }
+    return scenes.get(scene_type, scenes["mochi"])
+
+
+def _generate_gemini_image_sync(scene_prompt: str) -> bytes | None:
+    if not GEMINI_API_KEY:
+        return None
+
+    for model_name in GEMINI_IMAGE_MODEL_CANDIDATES:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        payload = {
+            "contents": [{"parts": [{"text": scene_prompt}]}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+            },
+        }
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": GEMINI_API_KEY,
+                },
+                json=payload,
+                timeout=45,
+            )
+            if resp.status_code != 200:
+                print(f"[Gemini Image] ({model_name}) HTTP {resp.status_code}: {resp.text[:200]}", flush=True)
+                continue
+
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                continue
+            parts = candidates[0].get("content", {}).get("parts") or []
+            for p in parts:
+                inline = p.get("inlineData") or p.get("inline_data")
+                if inline and inline.get("data"):
+                    return base64.b64decode(inline["data"])
+        except Exception as exc:
+            print(f"[Gemini Image] ({model_name}) Error: {exc}", flush=True)
+
+    return None
 
 
 def _send_gemini_request(url: str, payload: dict) -> requests.Response:
@@ -446,7 +625,11 @@ def _send_gemini_request(url: str, payload: dict) -> requests.Response:
     )
 
 
-def _call_gemini_chat(messages: list[dict], temp: float = 0.78) -> str:
+def _call_gemini_chat(
+    messages: list[dict],
+    temp: float = 0.78,
+    user_image_parts: list[dict] | None = None,
+) -> str:
     if not GEMINI_API_KEY:
         print("[Gemini Primary] GEMINI_API_KEY is empty.", flush=True)
         return ""
@@ -465,6 +648,13 @@ def _call_gemini_chat(messages: list[dict], temp: float = 0.78) -> str:
             contents[-1]["parts"][0]["text"] += f"\n{text}"
         else:
             contents.append({"role": gemini_role, "parts": [{"text": text}]})
+
+    if user_image_parts:
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"].extend(user_image_parts)
+        else:
+            parts = [{"text": "看看我傳給你的這張照片"}] + user_image_parts
+            contents.append({"role": "user", "parts": parts})
 
     if not contents:
         return ""
@@ -564,16 +754,29 @@ def _call_groq_chat(messages: list[dict], temp: float = 0.75) -> str:
     return ""
 
 
-def _call_llm_with_fallback(messages: list[dict], temp: float = 0.78) -> str:
-    reply = _call_gemini_chat(messages, temp=temp)
+def _call_llm_with_fallback(
+    messages: list[dict],
+    temp: float = 0.78,
+    user_image_parts: list[dict] | None = None,
+) -> str:
+    reply = _call_gemini_chat(messages, temp=temp, user_image_parts=user_image_parts)
     if reply:
         return reply
     return _call_groq_chat(messages, temp=temp)
 
 
-def generate_reona_reply(user_text: str, was_sulking: bool, shared_story: bool) -> str:
+async def generate_reona_reply(
+    user_text: str,
+    was_sulking: bool,
+    shared_story: bool,
+    user_image_parts: list[dict] | None = None,
+) -> tuple[str, bytes | None]:
     recent_turns = load_recent_turns()
-    print(f"[Trace] user={user_text!r} gem={bool(GEMINI_API_KEY)} groq={bool(groq_client)}", flush=True)
+    print(
+        f"[Trace] user={user_text!r} imgs={len(user_image_parts or [])} "
+        f"gem={bool(GEMINI_API_KEY)} groq={bool(groq_client)}",
+        flush=True,
+    )
     snapshot = compute_snapshot()
     now = now_sydney()
 
@@ -583,37 +786,65 @@ def generate_reona_reply(user_text: str, was_sulking: bool, shared_story: bool) 
         if isinstance(t, dict) and t.get("role") == "assistant"
     ]
 
+    # 檢查 Nick 是否跟她要照片
+    generated_img: bytes | None = None
+    photo_note = ""
+    scene_type = _detect_photo_request(user_text)
+    if scene_type:
+        can_gen, reason = _can_generate_image_today()
+        if can_gen:
+            scene_prompt, scene_desc = _build_scene_prompt(scene_type, now.hour)
+            generated_img = await asyncio.to_thread(_generate_gemini_image_sync, scene_prompt)
+            if generated_img:
+                _record_image_generated()
+                photo_note = f"\n【附圖提示】你剛剛順手拍了一張照片傳給 Nick（畫面內容：{scene_desc}），文字自然搭配這張照片講話就好。"
+        elif reason == "limit":
+            photo_note = "\n【情境提示】今天已經傳過好幾張照片懶得再拍了，用自然撒嬌的方式推託一下（例如手機在充電或懶得動）。"
+        elif reason == "cooldown":
+            photo_note = "\n【情境提示】剛剛才拍過照片，先用口語隨意聊聊不另外拍照。"
+
     sulk_note = ""
     if was_sulking and shared_story:
         sulk_note = "\n【情緒提示】前面密 Nick 3 次沒回有點小生氣，但他分享近況了，先嘴硬小唸再消氣。"
     elif was_sulking:
         sulk_note = "\n【情緒提示】前面密 Nick 3 次沒回在傲嬌，他終於回了，帶點小委屈。"
 
+    effective_user_text = user_text if user_text else "（傳了一張照片給你看）"
+    if user_image_parts and user_text:
+        prompt_user_text = f"{user_text}\n（附帶了照片，請結合照片內容自然回應）"
+    elif user_image_parts:
+        prompt_user_text = "（傳了一張照片給你，請自然評論照片內容並跟他聊天）"
+    else:
+        prompt_user_text = user_text
+
     messages = [
         {
             "role": "system",
-            "content": f"{SYSTEM_PROMPT}\n\n{snapshot}{sulk_note}",
+            "content": f"{SYSTEM_PROMPT}\n\n{snapshot}{sulk_note}{photo_note}",
         }
     ]
     messages.extend(recent_turns[-8:])
-    messages.append({"role": "user", "content": user_text})
+    messages.append({"role": "user", "content": prompt_user_text})
 
-    raw_reply = _call_llm_with_fallback(messages, temp=0.78)
+    raw_reply = await asyncio.to_thread(
+        _call_llm_with_fallback,
+        messages,
+        0.78,
+        user_image_parts,
+    )
     final_reply = light_clean_reply(raw_reply, now.hour)
 
     if not final_reply:
         last_bot = recent_asst[-1] if recent_asst else ""
         final_reply = _network_fallback(last_bot=last_bot, recent_asst=recent_asst)
 
-    if any(k in final_reply for k in ["肚子痛", "腸胃", "拉肚子", "吃太辣", "吃太油"]):
-        set_physical_state("腸胃有點不舒服", hours=4.0)
-    elif any(k in final_reply for k in ["好累", "想睡覺", "趕稿", "眼睛酸", "肩膀硬", "沒睡好"]):
-        set_physical_state("趕稿有點累、想休息", hours=3.0)
-    elif any(k in final_reply for k in ["低血糖", "頭暈", "著涼", "噴嚏", "那個", "生理期"]):
-        set_physical_state("身體有點微倦、偏弱需休息", hours=3.5)
+    if any(k in final_reply for k in ["練腿", "重訓", "跑步", "肌肉酸"]):
+        set_physical_state("剛健身完肌肉有點微酸，精神很好", hours=2.5)
+    elif any(k in final_reply for k in ["好累", "想睡覺", "沒睡好"]):
+        set_physical_state("有點懶洋洋想窩沙發休息", hours=2.5)
 
     reona_emo = detect_emotion(final_reply)
-    if reona_emo != "neutral" or any(k in final_reply for k in ["麻糬", "交稿", "畫完", "剛吃", "剛喝"]):
+    if reona_emo != "neutral" or any(k in final_reply for k in ["麻糬", "健身", "畫完", "剛吃", "剛喝"]):
         cat = "notable_event" if reona_emo != "neutral" else "routine"
         log_memory("Reona", final_reply, category=cat, emotion_tag=reona_emo)
 
@@ -623,11 +854,13 @@ def generate_reona_reply(user_text: str, was_sulking: bool, shared_story: bool) 
     if any(k in final_reply for k in ["剛吃完", "剛喝完", "吃飽了", "剛泡了"]):
         set_meal_mutex(final_reply, hours=2)
 
-    recent_turns.append({"role": "user", "content": user_text})
-    recent_turns.append({"role": "assistant", "content": final_reply})
+    stored_user = f"[傳了照片] {user_text}".strip() if user_image_parts else effective_user_text
+    stored_asst = f"[附了生活照] {final_reply}" if generated_img else final_reply
+    recent_turns.append({"role": "user", "content": stored_user})
+    recent_turns.append({"role": "assistant", "content": stored_asst})
     save_recent_turns_atomic(recent_turns)
 
-    return final_reply
+    return final_reply, generated_img
 
 
 class ReonaBot(discord.Client):
@@ -671,22 +904,34 @@ class ReonaBot(discord.Client):
             return
 
         user_text = message.content.strip()
-        if not user_text:
+        user_image_parts = await _extract_discord_images(message)
+        if not user_text and not user_image_parts:
             return
 
         recent_turns = load_recent_turns()
-        shared_story = extract_and_update_state(user_text, recent_turns)
+        shared_story = extract_and_update_state(user_text or "分享照片", recent_turns)
         was_sulking = on_nick_replied(shared_story=shared_story)
 
         async with message.channel.typing():
-            reply = generate_reona_reply(user_text, was_sulking, shared_story)
+            reply, generated_img = await generate_reona_reply(
+                user_text=user_text,
+                was_sulking=was_sulking,
+                shared_story=shared_story,
+                user_image_parts=user_image_parts,
+            )
 
-        if reply and reply.strip():
+        if (reply and reply.strip()) or generated_img:
             is_flirty_or_affectionate = was_sulking or any(
                 k in user_text for k in ["寶貝", "愛你", "想你", "泡你"]
             )
             voice_chance = 0.20 if is_flirty_or_affectionate else 0.0
-            await send_with_optional_voice(message.channel, reply.strip(), voice_chance=voice_chance)
+            await send_with_optional_voice(
+                message.channel,
+                reply.strip(),
+                voice_chance=voice_chance,
+                image_bytes=generated_img,
+                image_filename="reona_life.png",
+            )
 
     @tasks.loop(minutes=10)
     async def proactive_ping_loop(self) -> None:
@@ -716,8 +961,35 @@ class ReonaBot(discord.Client):
             "",
         )
 
+        # 偶爾主動分享一張生活隨拍（受每日上限與冷卻保護）
+        if random.random() < 0.15:
+            can_gen, _ = _can_generate_image_today()
+            if can_gen:
+                scene_type = random.choice(["mochi", "food_coffee", "room_view"])
+                scene_prompt, _ = _build_scene_prompt(scene_type, now.hour)
+                img_bytes = await asyncio.to_thread(_generate_gemini_image_sync, scene_prompt)
+                if img_bytes:
+                    _record_image_generated()
+                    captions = {
+                        "mochi": "你看麻糬這隻大胖橘現在睡成這樣",
+                        "food_coffee": "剛弄好這個，順手拍給你看",
+                        "room_view": "今天雪梨天氣超好，給你看一下窗外",
+                    }
+                    cap = captions[scene_type]
+                    recent_turns.append({"role": "assistant", "content": f"[附了生活照] {cap}"})
+                    save_recent_turns_atomic(recent_turns)
+                    await send_with_optional_voice(
+                        channel,
+                        cap,
+                        image_bytes=img_bytes,
+                        image_filename="reona_daily.png",
+                    )
+                    return
+
         if random.random() < 0.35:
             _, routine_msg = trigger_routine_action()
+            if not routine_msg or any(k in routine_msg for k in ["趕稿", "客戶", "交稿", "胃痛"]):
+                routine_msg = random.choice(RELAXED_ROUTINES)
             if routine_msg and routine_msg != last_bot_msg:
                 recent_turns.append({"role": "assistant", "content": routine_msg})
                 save_recent_turns_atomic(recent_turns)
@@ -749,7 +1021,7 @@ class ReonaBot(discord.Client):
 if __name__ == "__main__":
     print(
         f"[Boot] gemini={bool(GEMINI_API_KEY)} models={GEMINI_MODEL_CANDIDATES} "
-        f"groq={bool(groq_client)} groq_models={GROQ_MODEL_CANDIDATES}",
+        f"img_models={GEMINI_IMAGE_MODEL_CANDIDATES} groq={bool(groq_client)}",
         flush=True,
     )
     _print_available_models()
