@@ -476,21 +476,33 @@ async def _extract_discord_images(message: discord.Message) -> list[dict]:
 
 
 def _detect_photo_request(user_text: str) -> bool:
-    photo_verbs = ["看看", "拍", "照片", "給我看", "傳一張", "發一張", "看下", "看一下", "長怎樣"]
-    photo_nouns = [
-        "麻糬", "貓", "胖橘", "健身", "運動", "身材", "自拍",
-        "你呢", "人呢", "房間", "窗外", "早餐", "咖啡",
-    ]
-    text_lower = user_text.lower()
-    has_verb = any(v in text_lower for v in photo_verbs)
-    has_noun = any(n in text_lower for n in photo_nouns)
+    text_lower = user_text.strip().lower()
+    if not text_lower:
+        return False
 
-    if has_verb and has_noun:
+    # 明顯在問文字／語意而不是要照片的情境先排除
+    non_photo_hints = ["什麼意思", "怎麼寫", "怎麼弄", "什麼歌", "哪一集", "為什麼"]
+    if any(h in text_lower for h in non_photo_hints) and "照" not in text_lower and "自拍" not in text_lower:
+        return False
+
+    direct_photo_triggers = [
+        "自拍", "拍張", "拍一下", "拍個", "傳一張", "發一張", "給我看", "照片", "拍拍",
+    ]
+    if any(t in text_lower for t in direct_photo_triggers):
         return True
-    if "自拍" in text_lower or "拍張" in text_lower:
+
+    # 「看看」放寬彈性：只要不是單純看文字／看訊息，多數「看看…」都視為想看畫面
+    if "看看" in text_lower or "看下" in text_lower or "看一下" in text_lower:
+        if "訊息" not in text_lower and "紀錄" not in text_lower:
+            return True
+
+    # 問近況或問人/貓在不在，也適度放寬（避免每次都生圖，但像「現在呢」「寶貝呢」「麻糬呢」也能接上）
+    soft_status_triggers = [
+        "你在幹嘛", "在幹嘛", "你在哪", "現在呢", "寶貝呢", "麻糬呢", "長怎樣", "想看",
+    ]
+    if any(s in text_lower for s in soft_status_triggers):
         return True
-    if "你在幹嘛" in text_lower or "你在哪" in text_lower:
-        return True
+
     return False
 
 
