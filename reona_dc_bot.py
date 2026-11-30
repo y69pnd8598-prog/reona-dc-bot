@@ -14,6 +14,7 @@ from discord.ext import tasks
 import requests
 from groq import Groq
 
+import reona_image
 from reona_bg_db import (
     check_and_claim_daily_greeting,
     compute_snapshot,
@@ -53,11 +54,6 @@ for m in [
     if m and m not in GEMINI_MODEL_CANDIDATES:
         GEMINI_MODEL_CANDIDATES.append(m)
 
-GEMINI_IMAGE_MODEL_CANDIDATES: list[str] = [
-    "gemini-2.5-flash-image",
-    "gemini-3.1-flash-image-preview",
-]
-
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 PREFERRED_GROQ_MODEL = (os.getenv("GROQ_MODEL") or "").strip()
 
@@ -65,9 +61,6 @@ FISH_API_KEY = (os.getenv("FISH_API_KEY") or "").strip()
 FISH_MODEL_ID = (os.getenv("FISH_MODEL_ID") or "").strip()
 
 MEMORY_JSON_PATH = Path(os.getenv("REONA_JSON_PATH", "reona_memory.json"))
-IMAGE_STATE_PATH = Path(os.getenv("REONA_IMAGE_STATE_PATH", "reona_image_state.json"))
-DAILY_IMAGE_LIMIT = _env_int("REONA_DAILY_IMAGE_LIMIT", 4)
-IMAGE_COOLDOWN_SECONDS = _env_int("REONA_IMAGE_COOLDOWN_SEC", 600)
 
 GROQ_MODEL_CANDIDATES: list[str] = []
 for m in [
@@ -91,7 +84,7 @@ SYSTEM_PROMPT = """你是 Reona，24 歲、在台北長大的女生，目前一�
 - 從容、微嬌又有點主動：生活步調很鬆，有自己的小主見，想 Nick 或想約他出門時會自然丟直球，也聽得懂雙關與撩話。
 - 台灣 24 歲女生真實口語：自然簡潔（約 1～2 句短句），把句子完整講完；一律用「你」、提到麻糬用「她」；**句尾嚴禁打全形句號「。」**；不寫散文旁白、不寫 `[附圖：...]` 這類方括號動作描述、少用 emoji，不要每句都硬黏「你呢」。
 - 優先回答 Nick 真正問的重點，**嚴禁照抄自己上一輪用過的開頭或句型，也嚴禁連續重複同一個詞或同一句話**；就算 Nick 連續傳類似的呼喚，也要換個自然的角度接話。
-- 當 Nick 傳圖片給你時，自然評論圖片內容並順著聊下去；當 Nick 跟你要照片（如看看麻糬、在幹嘛、剛健身完等），系統若成功附圖，文字就像剛隨手拍好傳給他一樣自然接話即可；若系統提示這次沒拍成，就用自然口語撒嬌推託，絕不自己打 `[附圖：...]` 假裝有傳照片。
+- 當 Nick 傳圖片給你時，自然評論圖片內容並順著聊下去；當 Nick 跟你要照片（如看看麻糬、在幹嘛、剛健身完等），系統若成功附圖，文字就像剛隨手拍好傳給他一樣自然接話即可；若系統提示這次沒拍成（因額度限制或冷卻），就用自然口語撒嬌推託，絕不自己打 `[附圖：...]` 假裝有傳照片。
 
 【語氣參考】
 - Nick：在幹嘛啊
@@ -142,8 +135,8 @@ def _print_available_models() -> None:
                     for m in models
                     if "generateContent" in (m.get("supportedGenerationMethods") or [])
                 ]
-                flash_names = [n for n in names if "flash" in n or "image" in n]
-                print(f"[Models][Gemini] relevant={flash_names[:12]} (total={len(names)})", flush=True)
+                flash_names = [n for n in names if "flash" in n]
+                print(f"[Models][Gemini] flash={flash_names[:10]} (total={len(names)})", flush=True)
             else:
                 print(f"[Models][Gemini] ListModels HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
         except Exception as exc:
@@ -436,7 +429,6 @@ def _deduplicate_repeated_clauses(text: str) -> str:
 
 def light_clean_reply(reply: str, hour: int) -> str:
     reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
-    # 移除模型偶爾自己腦補的 [附圖：...] 或 [照片：...] 方括號假標籤
     reply = re.sub(r"[\[【]\s*(?:附圖|照片|圖片|隨拍)[^\]】]*[\]】]\s*", "", reply).strip()
     reply = reply.replace("妳", "你").replace("牠", "她")
     reply = _deduplicate_repeated_clauses(reply)
@@ -459,9 +451,6 @@ def light_clean_reply(reply: str, hour: int) -> str:
     return _deduplicate_repeated_clauses(reply).rstrip("。").strip()
 
 
-# ==========================================
-# 多模態看圖：下載 Discord 附件並轉成 inlineData
-# ==========================================
 async def _extract_discord_images(message: discord.Message) -> list[dict]:
     image_parts: list[dict] = []
     allowed_types = {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"}
@@ -486,133 +475,23 @@ async def _extract_discord_images(message: discord.Message) -> list[dict]:
     return image_parts
 
 
-# ==========================================
-# 生活感生圖：每日配額控管 + Gemini 原生生圖
-# ==========================================
-def _can_generate_image_today() -> tuple[bool, str]:
-    now = now_sydney()
-    today_str = now.strftime("%Y-%m-%d")
-    state = {"date": today_str, "count": 0, "last_ts": 0.0}
-
-    if IMAGE_STATE_PATH.exists():
-        try:
-            loaded = json.loads(IMAGE_STATE_PATH.read_text(encoding="utf-8"))
-            if loaded.get("date") == today_str:
-                state = loaded
-        except Exception:
-            pass
-
-    if state.get("count", 0) >= DAILY_IMAGE_LIMIT:
-        return False, "limit"
-    if now.timestamp() - float(state.get("last_ts", 0.0)) < IMAGE_COOLDOWN_SECONDS:
-        return False, "cooldown"
-    return True, "ok"
-
-
-def _record_image_generated() -> None:
-    now = now_sydney()
-    today_str = now.strftime("%Y-%m-%d")
-    count = 0
-    if IMAGE_STATE_PATH.exists():
-        try:
-            loaded = json.loads(IMAGE_STATE_PATH.read_text(encoding="utf-8"))
-            if loaded.get("date") == today_str:
-                count = int(loaded.get("count", 0))
-        except Exception:
-            pass
-
-    payload = {"date": today_str, "count": count + 1, "last_ts": now.timestamp()}
-    tmp = IMAGE_STATE_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, IMAGE_STATE_PATH)
-
-
-def _detect_photo_request(user_text: str) -> str | None:
+def _detect_photo_request(user_text: str) -> bool:
     photo_verbs = ["看看", "拍", "照片", "給我看", "傳一張", "發一張", "看下", "看一下", "長怎樣"]
-    if not any(v in user_text for v in photo_verbs):
-        return None
+    photo_nouns = [
+        "麻糬", "貓", "胖橘", "健身", "運動", "身材", "自拍",
+        "你呢", "人呢", "房間", "窗外", "早餐", "咖啡",
+    ]
+    text_lower = user_text.lower()
+    has_verb = any(v in text_lower for v in photo_verbs)
+    has_noun = any(n in text_lower for n in photo_nouns)
 
-    if any(k in user_text for k in ["麻糬", "貓", "胖橘", "主子"]):
-        return "mochi"
-    if any(k in user_text for k in ["健身", "運動", "重訓", "穿搭", "身材", "自拍", "你呢", "人呢"]):
-        return "gym_lifestyle"
-    if any(k in user_text for k in ["吃什麼", "早餐", "午餐", "晚餐", "咖啡", "飲料", "點心", "喝什麼"]):
-        return "food_coffee"
-    if any(k in user_text for k in ["畫", "插畫", "作品", "塗鴉", "草圖"]):
-        return "sketch"
-    if any(k in user_text for k in ["房間", "窗外", "天氣", "雪梨", "在幹嘛", "你在哪"]):
-        return "room_view"
-    return None
-
-
-def _build_scene_prompt(scene_type: str, hour: int) -> tuple[str, str]:
-    is_evening = hour >= 19 or hour < 6
-    lighting = "warm cozy indoor evening lamp light" if is_evening else "bright natural Australian daylight streaming through window"
-
-    scenes = {
-        "mochi": (
-            f"Candid smartphone photo taken in a cozy modern Sydney apartment, a chubby fluffy orange and white tabby cat lounging belly-up on a soft beige rug, {lighting}, natural authentic daily life photography, no text, no watermark",
-            "剛隨手拍了一張麻糬的蠢樣",
-        ),
-        "gym_lifestyle": (
-            f"Aesthetic candid smartphone mirror or flatlay photo in a bright Sydney apartment bedroom, sleek light pastel gym set and water bottle beside a full-length mirror, slender petite 160cm young Taiwanese woman aesthetic vibe without showing full face, {lighting}, natural casual lifestyle photo, no text",
-            "剛運動完回來隨手拍一張給你看",
-        ),
-        "food_coffee": (
-            f"Candid smartphone overhead photo on a wooden cafe or apartment table in Sydney, iced latte in a glass cup next to avocado toast and berries, {lighting}, natural everyday food photo, no text",
-            "剛弄好準備開吃，先拍給你看",
-        ),
-        "sketch": (
-            f"Candid smartphone photo of an iPad Pro resting on a cozy wooden desk in a Sydney apartment showing a cute pastel digital illustration doodle on screen, warm coffee mug nearby, {lighting}, natural photo, no text",
-            "今天心情好隨便畫的小塗鴉",
-        ),
-        "room_view": (
-            f"Candid smartphone photo looking out from a cozy Sydney apartment balcony with green trees, blue sky, and a glimpse of an orange tabby cat sitting by the glass door, {lighting}, authentic daily snapshot, no text",
-            "我這邊窗外現在長這樣",
-        ),
-    }
-    return scenes.get(scene_type, scenes["mochi"])
-
-
-def _generate_gemini_image_sync(scene_prompt: str) -> bytes | None:
-    if not GEMINI_API_KEY:
-        return None
-
-    for model_name in GEMINI_IMAGE_MODEL_CANDIDATES:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": scene_prompt}]}],
-            "generationConfig": {
-                "responseModalities": ["IMAGE"],
-            },
-        }
-        try:
-            resp = requests.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": GEMINI_API_KEY,
-                },
-                json=payload,
-                timeout=45,
-            )
-            if resp.status_code != 200:
-                print(f"[Gemini Image] ({model_name}) HTTP {resp.status_code}: {resp.text[:200]}", flush=True)
-                continue
-
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                continue
-            parts = candidates[0].get("content", {}).get("parts") or []
-            for p in parts:
-                inline = p.get("inlineData") or p.get("inline_data")
-                if inline and inline.get("data"):
-                    return base64.b64decode(inline["data"])
-        except Exception as exc:
-            print(f"[Gemini Image] ({model_name}) Error: {exc}", flush=True)
-
-    return None
+    if has_verb and has_noun:
+        return True
+    if "自拍" in text_lower or "拍張" in text_lower:
+        return True
+    if "你在幹嘛" in text_lower or "你在哪" in text_lower:
+        return True
+    return False
 
 
 def _send_gemini_request(url: str, payload: dict) -> requests.Response:
@@ -787,25 +666,17 @@ async def generate_reona_reply(
         for t in recent_turns[-4:]
         if isinstance(t, dict) and t.get("role") == "assistant"
     ]
+    context_hint = f"{user_text} {' '.join(recent_asst[-2:])}".strip()
 
-    # 檢查 Nick 是否跟她要照片
     generated_img: bytes | None = None
     photo_note = ""
-    scene_type = _detect_photo_request(user_text)
-    if scene_type:
-        can_gen, reason = _can_generate_image_today()
-        if can_gen:
-            scene_prompt, scene_desc = _build_scene_prompt(scene_type, now.hour)
-            generated_img = await asyncio.to_thread(_generate_gemini_image_sync, scene_prompt)
-            if generated_img:
-                _record_image_generated()
-                photo_note = f"\n【附圖提示】你剛剛順手拍了一張照片傳給 Nick（畫面內容：{scene_desc}），文字自然搭配這張照片講話就好。"
-            else:
-                photo_note = "\n【情境提示】剛剛想拍照但手機在充電或麻糬跑走躲起來了，這次沒有附上照片，用自然撒嬌的口語跟 Nick 聊就好，絕不假裝有傳照片。"
-        elif reason == "limit":
-            photo_note = "\n【情境提示】今天已經傳過好幾張照片懶得再拍了，這次沒有附上照片，用自然撒嬌的方式推託一下。"
-        elif reason == "cooldown":
-            photo_note = "\n【情境提示】剛剛才拍過照片，這次沒有附上照片，先用口語隨意聊聊不另外拍照。"
+    if _detect_photo_request(user_text):
+        scene_prompt, scene_desc = reona_image.generate_reona_image_prompt_sync(context_hint, now.hour)
+        generated_img = await asyncio.to_thread(reona_image.generate_and_save_image_bytes_sync, scene_prompt)
+        if generated_img:
+            photo_note = f"\n【附圖提示】你剛剛傳送了一張自拍照（畫面內容：{scene_desc}），文字自然搭配這張照片互動就好。"
+        else:
+            photo_note = "\n【情境提示】剛剛想拍照但手機在充電或麻糬跑走躲起來了，這次沒有附上照片，用自然撒嬌的口語跟 Nick 聊就好，絕不寫『[附圖：...]』旁白。"
 
     sulk_note = ""
     if was_sulking and shared_story:
@@ -934,7 +805,7 @@ class ReonaBot(discord.Client):
                 reply.strip(),
                 voice_chance=voice_chance,
                 image_bytes=generated_img,
-                image_filename="reona_life.png",
+                image_filename="reona_selfie.png",
             )
 
     @tasks.loop(minutes=10)
@@ -965,30 +836,27 @@ class ReonaBot(discord.Client):
             "",
         )
 
-        # 偶爾主動分享一張生活隨拍（受每日上限與冷卻保護）
+        # 偶爾主動分享一張自拍／生活照（走 reona_image 模組，受每日上限與冷卻保護）
         if random.random() < 0.15:
-            can_gen, _ = _can_generate_image_today()
-            if can_gen:
-                scene_type = random.choice(["mochi", "food_coffee", "room_view"])
-                scene_prompt, _ = _build_scene_prompt(scene_type, now.hour)
-                img_bytes = await asyncio.to_thread(_generate_gemini_image_sync, scene_prompt)
-                if img_bytes:
-                    _record_image_generated()
-                    captions = {
-                        "mochi": "你看麻糬這隻大胖橘現在睡成這樣",
-                        "food_coffee": "剛弄好這個，順手拍給你看",
-                        "room_view": "今天雪梨天氣超好，給你看一下窗外",
-                    }
-                    cap = captions[scene_type]
-                    recent_turns.append({"role": "assistant", "content": f"[附了生活照] {cap}"})
-                    save_recent_turns_atomic(recent_turns)
-                    await send_with_optional_voice(
-                        channel,
-                        cap,
-                        image_bytes=img_bytes,
-                        image_filename="reona_daily.png",
-                    )
-                    return
+            scene_hint = random.choice(["麻糬翻肚", "手沖拿鐵", "雪梨窗外"])
+            scene_prompt, _ = reona_image.generate_reona_image_prompt_sync(scene_hint, now.hour)
+            img_bytes = await asyncio.to_thread(reona_image.generate_and_save_image_bytes_sync, scene_prompt)
+            if img_bytes:
+                captions = {
+                    "麻糬翻肚": "你看麻糬這隻大胖橘現在睡成這樣",
+                    "手沖拿鐵": "剛弄好這個，順手拍給你看",
+                    "雪梨窗外": "今天雪梨天氣超好，給你看一下窗外",
+                }
+                cap = captions[scene_hint]
+                recent_turns.append({"role": "assistant", "content": f"[附了生活照] {cap}"})
+                save_recent_turns_atomic(recent_turns)
+                await send_with_optional_voice(
+                    channel,
+                    cap,
+                    image_bytes=img_bytes,
+                    image_filename="reona_daily.png",
+                )
+                return
 
         if random.random() < 0.35:
             _, routine_msg = trigger_routine_action()
@@ -1023,11 +891,7 @@ class ReonaBot(discord.Client):
 
 
 if __name__ == "__main__":
-    print(
-        f"[Boot] gemini={bool(GEMINI_API_KEY)} models={GEMINI_MODEL_CANDIDATES} "
-        f"img_models={GEMINI_IMAGE_MODEL_CANDIDATES} groq={bool(groq_client)}",
-        flush=True,
-    )
+    print(f"[Boot] gemini={bool(GEMINI_API_KEY)} groq={bool(groq_client)}", flush=True)
     _print_available_models()
     bot = ReonaBot()
     bot.run(DISCORD_TOKEN)
