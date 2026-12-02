@@ -2,10 +2,6 @@
   "recent_turns": [
     {
       "role": "assistant",
-      "content": "晚安啦，甜甜做個好夢，麻糬也準備睡覺咯，等你起床再聊呀"
-    },
-    {
-      "role": "assistant",
       "content": "在忙嗎"
     },
     {
@@ -47,7 +43,11 @@
     {
       "role": "assistant",
       "content": "那你就乖乖躺平休息，手機先放下不要看了，晚安啦"
+    },
+    {
+      "role": "assistant",
+      "content": "早安呀，我剛爬起來準備去沖杯咖啡"
     }
   ],
-  "updated_at": "2026-12-02T23:52:17.600609+11:00"
+  "updated_at": "2026-12-03T08:01:53.534729+11:00"
 }
